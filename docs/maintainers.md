@@ -1,0 +1,56 @@
+# 维护与分发
+
+[返回首页](../README.md) · [贡献指南](../CONTRIBUTING.md) · [安全说明](../SECURITY.md)
+
+## 发布前验证
+
+```bash
+npm ci
+npm run doctor
+npm run typecheck
+npm run lint
+npm test
+npm run demo
+```
+
+用虚构数据验证首次进入、快捷提问、会话切换与小屏布局。离线测试通过不能证明模型服务实时可用。
+
+## 代码结构导览
+
+仓库按部署单元分顶层目录：`src/` 是公用核心（core + adapters + channels/web 网页界面，供本地版各入口共用）；`local/` 是本地版专属入口（TUI `cli/`、QQ 机器人 `qq/`、演示 `demo/`）；`landing/` 是项目介绍落地页（React+Vite，发 GitHub Pages，与运行时无关）。历史上另有线上托管版（`gateway/` 多用户网关 + `admin/` 管理台 + `update/` 更新分发后台），已于 2026-10 整体下线并从仓库移除（留档见仓库 git 历史）。
+
+依赖方向：channels → core ← adapters。core 定义校内数据接入的端口（`src/core/school.ts`：学期规则、节次作息、课表数据来源）并只依赖端口；adapters 实现端口并可自由使用 core；channels（终端/网页/QQ）只做装配与展示，不 import 任何具体实现。core 与 channels 里 import 具体实现视为架构违规。
+
+| 目录/模块 | 职责 |
+|---|---|
+| `local/cli/index.ts` | 终端主入口：装配数据接入层（`import "../../src/adapters"`）、凭证引导、拉起 QQ 桥 / 网页服务 / 待办调度、TUI 循环 |
+| `src/channels/web/` | 网页服务与页面（聊天/大厅/日程/课表/待办/知识库） |
+| `local/qq/` | QQ 官方机器人桥 |
+| `src/core/agent.ts` | agent 组装：core 通用工具 + 数据接入层贡献的课表工具合并；提示词骨架在 `src/core/prompt.ts`，学期段运行时渲染自 `data/term-dates.json`，不在代码里硬编码 |
+| `src/core/tools/` | 通用工具聚合（文件/文档/记忆/待办/知识库/番茄钟/设置/天气/时间） |
+| `src/adapters/custom/` | 内置手动课表实现：学期规则（`academics.ts`）、课表查询工具（`tools/schedule.ts`，只读本地导入缓存）、提示词段（`prompt.ts`） |
+| `src/adapters/index.ts` | 装配点：登记内置 custom，按设置页保存的 schoolId 选定默认学校（不可用时回落 custom） |
+| `src/core/memory/` | 两层记忆（短期 session.json / 长期 memory.json） |
+| `src/core/paths.ts` | 项目根、`dataDir()`、`isInsideDir()` 路径护栏、`migratedDataPath()` 状态文件归位——**全项目唯一实现，不要在别处重写** |
+| `src/core/json-cache.ts` | 免登录 JSON 缓存骨架（schedule/exam-cache 的公共约定） |
+| `src/core/repo-publish.ts` | Gitee/GitHub 日历发布三步流程骨架，平台差异在各自 publish 模块 |
+| `src/core/fetch-result.ts` | 统一抓取结果类型（数据接入层与 weather 共用） |
+| `src/core/workspace-data.ts` | 待办 / 上传文件的跨层共享存储 |
+
+状态文件（session.json、memory.json、qq-allowlist.json、qq-bridge.log）统一放 `data/` 下；旧版本散在项目根的文件会在首次运行时自动搬过去。`credentials.enc` 同样放 `data/` 下（跟 `RAPTOR_DATA_DIR` 走，支持 `RAPTOR_CREDENTIALS_FILE` 单独重定向）；旧版本在项目根的凭证首次运行时自动搬入。命令行、网页、桌面端共用同一个数据目录：桌面端默认用 `%APPDATA%\courseraptor-desktop\data`，在其 userData 目录放一个 `data-dir.txt`（第一行写绝对路径）即可改指向仓库的 `data/`。
+
+## 安装包内容
+
+`scripts/package-policy.mjs` 定义包内容：应用源码、入口、脚本、测试、依赖锁文件与选定的公开文档/素材。新增需要随包分发的文档时同步更新该清单。
+
+`data/`、`outputs/`、下载、日志、环境文件和根目录凭证不进入安装包。公共校历基础值在 `src/adapters/custom/academics.ts`；学生自己的校历修正保存在本地并在升级时保留。如果需要全体同步校历，后续应设计专用的公共校历数据源，不能直接分发个人 `data/term-dates.json`。
+
+发版前检查最终 zip 的文件清单，确认没有私密文件；不要直接压缩已使用的项目目录转发给同学。历史安装包若由旧打包脚本生成，应由维护者检查是否夹带个人文件，再决定撤回或替换。
+
+除便携 zip 外，`node scripts/package-exe.mjs --selftest` 会把同一份 zip 嵌进 .NET 启动器，打成单文件 exe（`courseraptor-vX.Y.Z-portable-win-x64.exe`，用 Windows 自带的 csc.exe 编译，无需第三方打包器）：同学双击后在 **exe 旁边**释放出 `CourseRaptor` 文件夹（exe 已在该文件夹内则直接复用，绿色版可原地升级；`RAPTOR_PORTABLE_HOME` 可整体重定向），版本号变化才重新释放，本地运行数据不在 zip 里、升级不覆盖。`--selftest` 会对同一安装目录跑两遍内置 `--raptor-selftest`（doctor），验证「首释放」与「秒开」两条路径。zip 与 exe 应作为同一版本的两个资产一起传 GitHub Release。
+
+## 版本发布
+
+正式发版走 GitHub Release：`npm run release` 提升版本号、打 Git 标签并推送，随后用 `node scripts/package-exe.mjs --selftest` 产出便携 zip 与单文件 exe，作为同一版本的两个资产一起传 GitHub Release。
+
+客户端更新检查默认对比 GitHub 仓库 `package.json` 的版本号（可用 `RAPTOR_UPDATE_SERVER` 覆盖为自建更新后台地址，必须 HTTPS）；`RAPTOR_NO_UPDATE_CHECK=1` 关闭检查。用户更新流程为 `/update` → 下载与覆盖应用文件 → 安装依赖 → 重启，升级会保护本机整个 `data/`、凭证、会话和输出目录。

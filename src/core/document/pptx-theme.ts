@@ -1,0 +1,691 @@
+/**
+ * PPT 品牌主题引擎：「纸墨朱砂」课件模板
+ *
+ * 版式与品牌既有导出物同构（课表图 classic 页头是参照系）：
+ * - 签名 motif：朱砂印章（圆形裁切 logo + 描边圈、整章旋转 -7°）——
+ *   封面页头一枚大印，章节页右下浅圈印，内容页页脚小圆 logo 落款，每页在场；
+ * - 封面：朱砂整版 + 居中大印章 + 楷体大标题浅字（官方三明治「深」端）；
+ * - 章节页：朱砂整版浅字（只有标题没有正文的页自动成为章节页）；
+ * - 内容页：暖纸浅底、墨色标题、朱砂深底表头表格，页脚细线 + 页码；
+ * - 不用「AI 味」装饰：无标题下划线、无满宽色带/侧边条，分组靠留白与对齐；
+ * - 色板与网页端（chat-page.ts 的 :root）、课表导出（schedule-svg.ts）同源。
+ *
+ * planPptSlides 是唯一事实源：pptx 渲染（renderPptxThemed）与网页预览载荷
+ * （buildPptPreview）都从同一份版式计划出发，保证「预览所见 = 成品所得」。
+ * 画布 10 × 5.625 英寸（16:9），字号按 13.33" 画布规范 ×0.75 换算。
+ */
+
+import { createHash } from "node:crypto";
+import { createRequire } from "node:module";
+
+import { loadLogoDataUri } from "../brand";
+import type { DeckBackground, DeckElement, SlideDeck } from "./ppt-dsl";
+import { latexToMathML } from "./ppt-latex";
+import { CALLOUT_LABEL, type DocumentSpec, type SlideSpec, type TableSpec } from "./types";
+
+const require = createRequire(import.meta.url);
+const requireAny = require as unknown as (id: string) => unknown;
+
+/** 统一中文字体名（pptx 里作为引用写入，阅读器回退到本机同名字体） */
+const FONT = "Microsoft YaHei";
+
+/** 与网页 :root / 课表导出同源的品牌色板（去掉 # 的 6 位十六进制） */
+export const PPT_THEME = {
+  paper: "FDFCF9", // 纸面（内容页底色，投影仪上比深纸更稳）
+  paperDeep: "F0EDE4", // 压深的纸（表格斑马纹）
+  ink: "25221C",
+  ink2: "5A554A",
+  ink3: "6E6656",
+  accent: "AD392C", // 朱砂（封面/章节页整版、表头）
+  accentDeep: "852B22",
+  rule: "E1DCCF", // 细线
+  onAccent: "FDFCF9", // 朱砂底上的浅字
+  onAccentDim: "E9C8C2", // 朱砂底上的次级浅字（页码/日期）
+} as const;
+
+export type PptSlideKind = "cover" | "section" | "content";
+
+/** 版式计划：一页的呈现形态（渲染与预览共用） */
+export interface PlannedPptSlide {
+  kind: PptSlideKind;
+  title: string;
+  subtitle?: string;
+  /** 封面署名 */
+  author?: string;
+  bullets?: string[];
+  table?: TableSpec;
+  notes?: string;
+  /** 内容页正文字号（按要点/行数自适应，预览侧同款缩小） */
+  bodySize: number;
+}
+
+/** blocks → slides 的自动分页（原 render.ts 内实现，随主题引擎一并收拢） */
+export function slidesFromBlocks(spec: DocumentSpec): SlideSpec[] {
+  const slides: SlideSpec[] = [];
+  // 组装期间 bullets 由构造保证存在；接口类型保持可选（展示方可空）
+  let cur: (SlideSpec & { bullets: string[] }) | null = null;
+  for (const b of spec.blocks ?? []) {
+    if (b.type === "heading" && (b.level ?? 1) <= 2) {
+      if (cur) slides.push(cur);
+      cur = { title: b.text, bullets: [] };
+    } else if (cur) {
+      if (b.type === "paragraph") cur.bullets.push(b.text);
+      else if (b.type === "list")
+        cur.bullets.push(...b.items.map((it, i) => (b.ordered ? `${i + 1}. ${it}` : it)));
+      else if (b.type === "table") cur.table = b.table;
+      else if (b.type === "callout")
+        cur.bullets.push(`【${CALLOUT_LABEL[b.tone ?? "key"]}】${b.text}`);
+    }
+  }
+  if (cur) slides.push(cur);
+  return slides;
+}
+
+function bulletsBodySize(n: number): number {
+  if (n <= 6) return 16;
+  if (n <= 9) return 15;
+  if (n <= 12) return 14;
+  return 13;
+}
+
+function tableBodySize(rows: number): number {
+  if (rows <= 6) return 13;
+  if (rows <= 9) return 11.5;
+  return 10.5;
+}
+
+/**
+ * 把 spec 排成版式计划：有主标题则首页为封面；只有标题、没有正文要点的
+ * 幻灯片视为章节页；其余为内容页。字号按内容量自适应，避免溢出。
+ */
+export function planPptSlides(spec: DocumentSpec): PlannedPptSlide[] {
+  const planned: PlannedPptSlide[] = [];
+  if (spec.title) {
+    planned.push({
+      kind: "cover",
+      title: spec.title,
+      ...(spec.author ? { author: spec.author } : {}),
+      bodySize: 0,
+    });
+  }
+  for (const s of spec.slides ?? slidesFromBlocks(spec)) {
+    const hasBody = !!(s.bullets?.length || s.table || s.subtitle);
+    planned.push({
+      kind: hasBody ? "content" : "section",
+      title: s.title,
+      ...(s.subtitle ? { subtitle: s.subtitle } : {}),
+      ...(s.bullets?.length ? { bullets: s.bullets } : {}),
+      ...(s.table ? { table: s.table } : {}),
+      ...(s.notes ? { notes: s.notes } : {}),
+      bodySize: s.table
+        ? tableBodySize(s.table.rows.length)
+        : bulletsBodySize(s.bullets?.length ?? 0),
+    });
+  }
+  if (planned.length === 0) planned.push({ kind: "content", title: "(空)", bodySize: 18 });
+  return planned;
+}
+
+// ── 网页预览载荷 ───────────────────────────────────────────────
+/** 预览载荷的体量上限：SSE 每轮对话都过一遍，全文留在成品文件里。
+ * 载荷本身在 core 造（工具返回值要带上它），校验闸在 channels/web。 */
+export const PREVIEW_SLIDE_CAP = 30;
+export const PREVIEW_BULLET_CAP = 12;
+export const PREVIEW_ROW_CAP = 8;
+/** free 页元素在预览载荷里的上限 */
+export const PREVIEW_ELEM_CAP = 30;
+export const PREVIEW_ELEM_TEXT_CAP = 120;
+
+/** 预览页种类：三种品牌版式页 + 自由版式页（代码工具的 blank 页） */
+export type PptPreviewKind = PptSlideKind | "free";
+
+/** 自由页元素（预览形态）：与渲染元素同构，前端按画布 10 × 5.625 英寸归一化定位 */
+export interface PptPreviewElement {
+  kind: "text" | "rect" | "ellipse" | "line" | "logo";
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  text?: string;
+  size?: number;
+  color?: string;
+  bold?: true;
+  align?: "left" | "center" | "right";
+  valign?: "top" | "middle" | "bottom";
+  font?: "kai";
+  fill?: string;
+  line?: string;
+  lineW?: number;
+  rotate?: number;
+}
+
+export interface PptPreviewSlide {
+  kind: PptPreviewKind;
+  /** free 页可以没有标题，其余版式页恒有 */
+  title?: string;
+  subtitle?: string;
+  author?: string;
+  bullets?: string[];
+  /** 被截断的要点数（>0 时前端显示「+N」） */
+  bulletCut?: number;
+  table?: { headers?: string[]; rows: (string | number)[][]; rowCut?: number };
+  notes?: string;
+  /** free 页：自由元素（截到 PREVIEW_ELEM_CAP，超出记 elemCut） */
+  elements?: PptPreviewElement[];
+  elemCut?: number;
+}
+
+export interface PptPreview {
+  /** 成品实际总页数（预览数组可能少于它） */
+  count: number;
+  slides: PptPreviewSlide[];
+}
+
+/** 单页版式计划 → 预览页（截断规则集中在这，两条构建路径共用） */
+function previewOfPlanned(s: {
+  kind: PptSlideKind;
+  title: string;
+  subtitle?: string;
+  author?: string;
+  bullets?: string[];
+  table?: TableSpec;
+  notes?: string;
+}): PptPreviewSlide {
+  const out: PptPreviewSlide = { kind: s.kind, title: s.title };
+  if (s.subtitle) out.subtitle = s.subtitle;
+  if (s.author) out.author = s.author;
+  if (s.notes) out.notes = s.notes;
+  if (s.bullets?.length) {
+    out.bullets = s.bullets.slice(0, PREVIEW_BULLET_CAP);
+    const cut = s.bullets.length - out.bullets.length;
+    if (cut > 0) out.bulletCut = cut;
+  }
+  if (s.table) {
+    const rows = s.table.rows.slice(0, PREVIEW_ROW_CAP);
+    out.table = {
+      ...(s.table.headers ? { headers: s.table.headers } : {}),
+      rows,
+    };
+    const cut = s.table.rows.length - rows.length;
+    if (cut > 0) out.table.rowCut = cut;
+  }
+  return out;
+}
+
+/** 从 spec 构建网页预览载荷（与渲染同一份版式计划） */
+export function buildPptPreview(spec: DocumentSpec): PptPreview {
+  const planned = planPptSlides(spec);
+  return {
+    count: planned.length,
+    slides: planned.slice(0, PREVIEW_SLIDE_CAP).map(previewOfPlanned),
+  };
+}
+
+// ── slide JSON 预览载荷（JSON 管线：ppt_save / convert_document） ──
+
+/** 预览载荷的体量上限：SSE 每轮对话都过一遍，全文留在成品文件里 */
+export const PREVIEW_DSL_SLIDE_CAP = 30;
+export const PREVIEW_DSL_ELEM_CAP = 30;
+export const PREVIEW_DSL_NOTES_CAP = 500;
+
+export interface PptDslPreviewSlide {
+  background?: DeckBackground;
+  motif?: "cover" | "section" | "plain";
+  elements: DeckElement[];
+  notes?: string;
+  /** 被截断的元素数（>0 时前端显示「+N 元素」） */
+  elemCut?: number;
+}
+
+export interface PptDslPreview {
+  /** 成品实际总页数（预览数组可能少于它） */
+  count: number;
+  slides: PptDslPreviewSlide[];
+}
+
+/** 从 slide deck 构建网页预览载荷（renderSlidesDeck 的同一份输入） */
+export function buildSlidesPreview(deck: SlideDeck): PptDslPreview {
+  const slides: PptDslPreviewSlide[] = [];
+  for (const s of deck.slides.slice(0, PREVIEW_DSL_SLIDE_CAP)) {
+    const capped = s.elements.slice(0, PREVIEW_DSL_ELEM_CAP);
+    const out: PptDslPreviewSlide = { elements: capped.map(previewElement) };
+    if (s.background) out.background = s.background;
+    if (s.motif) out.motif = s.motif;
+    if (s.notes) out.notes = s.notes.slice(0, PREVIEW_DSL_NOTES_CAP);
+    const cut = s.elements.length - capped.length;
+    if (cut > 0) out.elemCut = cut;
+    slides.push(out);
+  }
+  return { count: deck.slides.length, slides };
+}
+
+/** 公式元素补 MathML 预览串（浏览器原生渲染；temml 失败就留空，前端降级源码文本） */
+function previewElement(el: DeckElement): DeckElement {
+  if (el.type !== "latex") return el;
+  const mathml = latexToMathML(el.latex);
+  return mathml ? { ...el, mathml } : el;
+}
+
+// ── pptx 渲染 ─────────────────────────────────────────────────
+/** 字号按官方规范（10" 画布）：封面 44/40/34/28、内容页标题 36/28 */
+function coverTitleSize(title: string): number {
+  const n = title.length;
+  if (n <= 10) return 44;
+  if (n <= 16) return 40;
+  if (n <= 24) return 34;
+  return 28;
+}
+
+function contentTitleSize(title: string): number {
+  return title.length > 16 ? 28 : 36;
+}
+
+function zhDate(d = new Date()): string {
+  return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日`;
+}
+
+/** 封面主标题用楷体（课表导出 classic 页头同款），正文仍用雅黑 */
+const FONT_KAI = "KaiTi";
+
+/** pptxgenjs 实例/页的最小结构面：渲染函数只用这些成员，选项都是宽 Record
+ *  （pptxgenjs 自带类型过重，CJS require 拿到的也是 any，这里收窄成结构闸） */
+export interface PptxSlide {
+  background: { color: string };
+  addText(
+    text: string | Array<{ text: string; options: Record<string, unknown> }>,
+    opts?: Record<string, unknown>,
+  ): void;
+  addShape(kind: string, opts?: Record<string, unknown>): void;
+  addImage(opts: Record<string, unknown>): void;
+  addTable(rows: unknown[], opts?: Record<string, unknown>): void;
+  addChart(type: string, data: unknown[], opts?: Record<string, unknown>): void;
+  addNotes(text: string): void;
+}
+
+export interface PptxDeck {
+  layout: string;
+  defineSlideMaster(def: Record<string, unknown>): void;
+  addSlide(opts?: { masterName?: string }): PptxSlide;
+  write(opts: { outputType: string }): Promise<unknown>;
+}
+
+/**
+ * 朱砂印章：圆形裁切 logo + 描边圈、整章旋转 -7°——课表导出 classic 页头
+ * 的同款印章，PPT 的签名 motif。logo 缺失时跳过，不破坏版式。
+ */
+export function addSeal(
+  slide: PptxSlide,
+  cx: number,
+  cy: number,
+  dia: number,
+  logo: string,
+  ringColor: string,
+  fillColor: string,
+): void {
+  const r = dia / 2;
+  const rot = { rotate: -7 };
+  slide.addShape("ellipse", {
+    x: cx - r,
+    y: cy - r,
+    w: dia,
+    h: dia,
+    fill: { color: fillColor },
+    line: { color: ringColor, width: 2.5 },
+    ...rot,
+  });
+  const img = dia * 0.8;
+  slide.addImage({
+    data: logo,
+    x: cx - img / 2,
+    y: cy - img / 2,
+    w: img,
+    h: img,
+    rounding: true,
+    ...rot,
+  });
+}
+
+/**
+ * 媒体去重：印章 motif 让同一份 logo 被 pptxgenjs 重复嵌入多份（它不合并
+ * 相同的 data URI），6 页小课件能膨胀到 5MB+。按内容哈希合并重复媒体，
+ * 并把所有 .rels 指回保留的那份——体积回到单份 logo 的量级。
+ * 注意 rels 里是相对目标（../media/xxx.png），替换必须按 media/ 段匹配，
+ * 只删文件不修 rels 会留下悬空引用，PowerPoint 打开就是破损图片。
+ */
+export async function dedupeMedia(buf: Buffer): Promise<Buffer> {
+  const JSZip = requireAny("jszip") as typeof import("jszip");
+  const zip = await JSZip.loadAsync(buf);
+  const keepByHash = new Map<string, string>();
+  const rename = new Map<string, string>(); // 待删名 → 保留名
+  for (const name of Object.keys(zip.files)) {
+    if (!/^ppt\/media\/[^/]+$/.test(name)) continue;
+    const file = zip.files[name];
+    if (!file) continue;
+    const data = await file.async("nodebuffer");
+    const hash = createHash("md5").update(data).digest("hex");
+    const keep = keepByHash.get(hash);
+    if (keep) rename.set(name, keep);
+    else keepByHash.set(hash, name);
+  }
+  if (rename.size === 0) return buf;
+  for (const name of Object.keys(zip.files)) {
+    if (!name.endsWith(".rels")) continue;
+    const file = zip.files[name];
+    if (!file) continue;
+    let xml = await file.async("string");
+    for (const [dup, keep] of rename) {
+      xml = xml
+        .split(`media/${dup.slice("ppt/media/".length)}`)
+        .join(`media/${keep.slice("ppt/media/".length)}`);
+    }
+    zip.file(name, xml);
+  }
+  for (const dup of rename.keys()) zip.remove(dup);
+  return Buffer.from(await zip.generateAsync({ type: "nodebuffer" }));
+}
+
+/** 裸 deck：pptxgenjs 实例 + 印章 logo，不挂母版（自由版式的 slide JSON 渲染器用） */
+export function newPptxDeck(): { pptx: PptxDeck; logo: string | null } {
+  // pptxgenjs 互操作形状不定（CJS default / 具名都有过），收窄成「零参构造出结构闸」
+  const mod = requireAny("pptxgenjs") as { default?: unknown };
+  const Ctor = (mod.default ?? mod) as new () => PptxDeck;
+  const pptx = new Ctor();
+  pptx.layout = "LAYOUT_16x9";
+  const logo = loadLogoDataUri();
+  return { pptx, logo };
+}
+
+/** 品牌画布：pptxgenjs 实例 + 三张母版（封面/章节/内容）+ 印章 logo（spec 路径用） */
+function newBrandDeck(): { pptx: PptxDeck; logo: string | null } {
+  const { pptx, logo } = newPptxDeck();
+
+  // 内容页母版：页脚细线（功能性分隔，不是装饰色带）+ 品牌字 + 圆形小 logo 落款 + 页码
+  pptx.defineSlideMaster({
+    title: "PPT_CONTENT",
+    background: { color: PPT_THEME.paper },
+    objects: [
+      { rect: { x: 0.55, y: 5.33, w: 8.4, h: 0.008, fill: { color: PPT_THEME.rule } } },
+      {
+        text: {
+          text: "COURSERAPTOR",
+          options: {
+            x: 0.55,
+            y: 5.36,
+            w: 2.6,
+            h: 0.22,
+            fontSize: 8.5,
+            charSpacing: 2,
+            color: PPT_THEME.ink3,
+            fontFace: FONT,
+          },
+        },
+      },
+      ...(logo
+        ? [{ image: { data: logo, x: 9.18, y: 5.14, w: 0.26, h: 0.26, rounding: true } }]
+        : []),
+    ],
+    slideNumber: {
+      x: 8.55,
+      y: 5.36,
+      w: 0.45,
+      h: 0.22,
+      fontSize: 9,
+      color: PPT_THEME.ink3,
+      fontFace: FONT,
+      align: "right",
+    },
+  });
+  // 章节页母版：朱砂整版 + 浅字页码（印章在页内画，母版只管底色与页码）
+  pptx.defineSlideMaster({
+    title: "PPT_SECTION",
+    background: { color: PPT_THEME.accent },
+    slideNumber: {
+      x: 8.4,
+      y: 5.36,
+      w: 0.5,
+      h: 0.22,
+      fontSize: 9,
+      color: PPT_THEME.onAccentDim,
+      fontFace: FONT,
+      align: "right",
+    },
+  });
+  // 封面母版：朱砂整版（官方三明治结构的「深」端）
+  pptx.defineSlideMaster({
+    title: "PPT_COVER",
+    background: { color: PPT_THEME.accent },
+  });
+  return { pptx, logo };
+}
+
+interface CoverInput {
+  title: string;
+  author?: string;
+  notes?: string;
+}
+
+function addCoverSlide(pptx: PptxDeck, s: CoverInput, logo: string | null): void {
+  // 官方规范的「深色封面」端：朱砂整版 + 居中大印章 + 楷体大标题浅字
+  const slide = pptx.addSlide({ masterName: "PPT_COVER" });
+  slide.background = { color: PPT_THEME.accent };
+  if (logo) addSeal(slide, 5, 1.08, 1.24, logo, PPT_THEME.onAccent, PPT_THEME.accent);
+  slide.addText(s.title, {
+    x: 0.7,
+    y: 2.15,
+    w: 8.6,
+    h: 1.45,
+    fontSize: coverTitleSize(s.title),
+    bold: true,
+    color: PPT_THEME.onAccent,
+    align: "center",
+    valign: "bottom",
+    fontFace: FONT_KAI,
+  });
+  if (s.author) {
+    slide.addText(s.author, {
+      x: 0.8,
+      y: 3.72,
+      w: 8.4,
+      h: 0.4,
+      fontSize: 15,
+      color: PPT_THEME.onAccentDim,
+      align: "center",
+      fontFace: FONT,
+    });
+  }
+  slide.addText(zhDate(), {
+    x: 0.8,
+    y: 4.2,
+    w: 8.4,
+    h: 0.3,
+    fontSize: 10.5,
+    color: PPT_THEME.onAccentDim,
+    align: "center",
+    fontFace: FONT,
+  });
+  if (s.notes) slide.addNotes(s.notes);
+}
+
+function addSectionSlide(
+  pptx: PptxDeck,
+  s: { title: string; notes?: string },
+  logo: string | null,
+): void {
+  const slide = pptx.addSlide({ masterName: "PPT_SECTION" });
+  slide.background = { color: PPT_THEME.accent };
+  slide.addText(s.title, {
+    x: 0.95,
+    y: 2.15,
+    w: 8.1,
+    h: 1.4,
+    fontSize: s.title.length > 14 ? 28 : 34,
+    bold: true,
+    color: PPT_THEME.onAccent,
+    valign: "middle",
+    fontFace: FONT,
+  });
+  // 朱砂底上的印章换浅色圈（同款旋转，签名 motif 不断档）
+  if (logo) addSeal(slide, 9.06, 4.98, 0.52, logo, PPT_THEME.onAccent, PPT_THEME.accent);
+  if (s.notes) slide.addNotes(s.notes);
+}
+
+interface ContentInput {
+  title: string;
+  subtitle?: string;
+  bullets?: string[];
+  table?: TableSpec;
+  notes?: string;
+  bodySize: number;
+}
+
+function addContentSlide(pptx: PptxDeck, s: ContentInput): void {
+  const slide = pptx.addSlide({ masterName: "PPT_CONTENT" });
+  slide.background = { color: PPT_THEME.paper };
+  slide.addText(s.title, {
+    x: 0.55,
+    y: 0.4,
+    w: 8.9,
+    h: 0.85,
+    fontSize: contentTitleSize(s.title),
+    bold: true,
+    color: PPT_THEME.ink,
+    valign: "bottom",
+    fontFace: FONT,
+    margin: 0,
+  });
+  let y = 1.75;
+  if (s.subtitle) {
+    slide.addText(s.subtitle, {
+      x: 0.55,
+      y: 1.34,
+      w: 8.9,
+      h: 0.36,
+      fontSize: 13.5,
+      italic: true,
+      color: PPT_THEME.ink2,
+      fontFace: FONT,
+      margin: 0,
+    });
+    y = 1.98;
+  }
+  if (s.bullets?.length) {
+    // 官方规范「每页要有视觉元素」：要点 ≤6 且无表格时排成数字圆圈行
+    // （朱砂圆 + 白色序号 + 行文字），否则回退紧凑列表
+    if (!s.table && s.bullets.length <= 6) {
+      const n = s.bullets.length;
+      const step = n <= 4 ? 0.82 : 0.66;
+      const top = Math.max(y, (y + 5.05 - n * step + 0.5) / 2);
+      s.bullets.forEach((t, i) => {
+        const cy = top + i * step;
+        slide.addText(String(i + 1), {
+          shape: "ellipse",
+          x: 0.62,
+          y: cy,
+          w: 0.36,
+          h: 0.36,
+          fill: { color: PPT_THEME.accent },
+          color: "FFFFFF",
+          bold: true,
+          fontSize: 13,
+          align: "center",
+          valign: "middle",
+          fontFace: FONT,
+          margin: 0,
+        });
+        slide.addText(t, {
+          x: 1.18,
+          y: cy - 0.09,
+          w: 8.2,
+          h: 0.54,
+          fontSize: s.bodySize,
+          color: PPT_THEME.ink,
+          valign: "middle",
+          fontFace: FONT,
+          margin: 0,
+        });
+      });
+    } else {
+      // 项目符号按规范精修：小方块 + 12pt 悬挂缩进 + 段后距，不用行距撑开；
+      // 要点与表格同页时给要点限高，表格接在其后，避免两者叠压
+      const h = s.table ? Math.min(2.2, 5.15 - y) : 5.15 - y;
+      slide.addText(
+        s.bullets.map((t) => ({
+          text: t,
+          options: { bullet: { code: "25AA", indent: 12 }, breakLine: true },
+        })),
+        {
+          x: 0.6,
+          y,
+          w: 8.8,
+          h,
+          fontSize: s.bodySize,
+          color: PPT_THEME.ink,
+          valign: "top",
+          fontFace: FONT,
+          paraSpaceAfter: 8,
+          margin: 0,
+        },
+      );
+      if (s.table) y += h + 0.1;
+    }
+  }
+  if (s.table) {
+    const headerRow = s.table.headers;
+    const bodyRows = s.table.rows;
+    const rows = [
+      ...(headerRow
+        ? [
+            headerRow.map((c) => ({
+              text: String(c ?? ""),
+              options: {
+                fill: { color: PPT_THEME.accentDeep },
+                color: PPT_THEME.onAccent,
+                bold: true,
+                fontFace: FONT,
+              },
+            })),
+          ]
+        : []),
+      ...bodyRows.map((r, i) =>
+        r.map((c) => ({
+          text: String(c ?? ""),
+          options: {
+            fill: { color: i % 2 === 0 ? PPT_THEME.paper : PPT_THEME.paperDeep },
+            color: PPT_THEME.ink,
+            fontFace: FONT,
+          },
+        })),
+      ),
+    ];
+    slide.addTable(rows, {
+      x: 0.55,
+      y,
+      w: 8.9,
+      fontSize: s.bodySize,
+      border: { pt: 0.5, color: PPT_THEME.rule },
+      fontFace: FONT,
+      valign: "middle",
+      autoPage: false,
+    });
+  }
+  if (s.notes) slide.addNotes(s.notes);
+}
+
+/** 主题化渲染：版式计划 → pptx 字节（pptxgenjs，16:9 = 10 × 5.625"） */
+export async function renderPptxThemed(spec: DocumentSpec): Promise<Buffer> {
+  const { pptx, logo } = newBrandDeck();
+  for (const s of planPptSlides(spec)) {
+    if (s.kind === "cover") addCoverSlide(pptx, s, logo);
+    else if (s.kind === "section") addSectionSlide(pptx, s, logo);
+    else addContentSlide(pptx, s);
+  }
+  return writeDeck(pptx);
+}
+
+async function writeDeck(pptx: PptxDeck): Promise<Buffer> {
+  const out = await pptx.write({ outputType: "nodebuffer" });
+  const raw = Buffer.isBuffer(out)
+    ? out
+    : Buffer.from(new Uint8Array(out as ArrayBuffer | Uint8Array));
+  return dedupeMedia(raw);
+}

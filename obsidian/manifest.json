@@ -1,0 +1,9 @@
+{
+  "id": "courseraptor",
+  "name": "CourseRaptor",
+  "version": "0.1.0",
+  "minAppVersion": "1.5.0",
+  "description": "CourseRaptor 课表与待办助手的 Obsidian 入口：侧栏查课、记待办，将今日日程与待办插入笔记。需本机运行 CourseRaptor 并配置模型。",
+  "author": "jiangshu",
+  "isDesktopOnly": true
+}
